@@ -293,5 +293,78 @@
       (should (string-match-p "/tmp/proj-a" txt))
       (should-not (string-match-p "sub1" txt)))))
 
+(defun dsh-emash-test--count-occurrences (needle haystack)
+  "Return number of non-overlapping occurrences of NEEDLE in HAYSTACK."
+  (let ((count 0)
+        (start 0))
+    (while (setq start (string-search needle haystack start))
+      (setq count (1+ count)
+            start (+ start (length needle))))
+    count))
+
+(ert-deftest dsh-emash-test-no-duplicate-on-block-end-and-settlement ()
+  "Verify `block-end', early flush, `assistant/attempt', and reconnect do not duplicate."
+  (with-temp-buffer
+    (dsh-emash-mode)
+    ;; Turn 1: real dsh stream protocol emits block-start -> deltas -> block-end(full text)
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json "{\"type\":\"turn/start\",\"seq\":1,\"time\":1000,\"data\":{\"turn\":1}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"start\",\"attemptId\":\"a1\",\"revision\":1,\"turn\":1,\"step\":1}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":2,\"index\":0,\"chunk\":{\"type\":\"block-start\",\"index\":0,\"blockType\":\"reasoning\"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":3,\"index\":1,\"chunk\":{\"type\":\"reasoning-delta\",\"index\":0,\"text\":\"UNIQUE_THINK\"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":4,\"index\":2,\"chunk\":{\"type\":\"block-end\",\"index\":0,\"block\":{\"type\":\"reasoning\",\"text\":\"UNIQUE_THINK\"}}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":5,\"index\":3,\"chunk\":{\"type\":\"block-start\",\"index\":1,\"blockType\":\"text\"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":6,\"index\":4,\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"Hello, \"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":7,\"index\":5,\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"UNIQUE_REPLY!\"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":8,\"index\":6,\"chunk\":{\"type\":\"block-end\",\"index\":1,\"block\":{\"type\":\"text\",\"text\":\"Hello, UNIQUE_REPLY!\"}}}"))
+    ;; Simulate an early flush (e.g. interleaved thought or abandoned end) before assistant/message
+    (dsh-emash-render-flush-stream t)
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json
+      "{\"type\":\"assistant/message\",\"seq\":2,\"time\":1005,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"UNIQUE_THINK\"},{\"type\":\"text\",\"text\":\"Hello, UNIQUE_REPLY!\"}]}}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"end\",\"attemptId\":\"a1\",\"revision\":9,\"index\":7,\"outcome\":{\"kind\":\"committed\",\"eventType\":\"assistant/message\",\"seq\":2}}"))
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json "{\"type\":\"turn/end\",\"seq\":3,\"time\":1006,\"data\":{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}}"))
+
+    (let ((txt (buffer-string)))
+      (should (= (dsh-emash-test--count-occurrences "Hello, UNIQUE_REPLY!" txt) 1))
+      (should (= (dsh-emash-test--count-occurrences "UNIQUE_THINK" txt) 1)))
+
+    ;; Turn 2: abandoned stream + assistant/attempt must not duplicate, and delta-less block-end works
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json "{\"type\":\"turn/start\",\"seq\":4,\"time\":2000,\"data\":{\"turn\":2}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"start\",\"attemptId\":\"a2\",\"revision\":10,\"turn\":2,\"step\":1}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a2\",\"revision\":11,\"index\":0,\"chunk\":{\"type\":\"text-delta\",\"index\":0,\"text\":\"ABORTED_ONCE\"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"end\",\"attemptId\":\"a2\",\"revision\":12,\"index\":1,\"outcome\":{\"kind\":\"abandoned\"}}"))
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json
+      "{\"type\":\"assistant/attempt\",\"seq\":5,\"time\":2001,\"data\":{\"turn\":2,\"step\":1,\"stream\":[{\"type\":\"text-chunks\",\"index\":0,\"texts\":[\"ABORTED_ONCE\"]}]}}"))
+    ;; Retry attempt using block-end without prior text-delta
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"start\",\"attemptId\":\"a3\",\"revision\":13,\"turn\":2,\"step\":1}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a3\",\"revision\":14,\"index\":0,\"chunk\":{\"type\":\"block-end\",\"index\":0,\"block\":{\"type\":\"text\",\"text\":\"BLOCK_END_ONLY\"}}}"))
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json
+      "{\"type\":\"assistant/message\",\"seq\":6,\"time\":2002,\"data\":{\"turn\":2,\"step\":1,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"BLOCK_END_ONLY\"}]}}}"))
+    (dsh-emash-render-handle-event
+     (dsh-emash-test--json "{\"type\":\"turn/end\",\"seq\":7,\"time\":2003,\"data\":{\"turn\":2,\"reason\":{\"kind\":\"completed\"}}}"))
+
+    (let ((txt (buffer-string)))
+      (should (= (dsh-emash-test--count-occurrences "ABORTED_ONCE" txt) 1))
+      (should (= (dsh-emash-test--count-occurrences "BLOCK_END_ONLY" txt) 1)))))
+
 (provide 'dsh-emash-test)
 ;;; dsh-emash-test.el ends here

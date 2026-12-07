@@ -50,6 +50,15 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
 (defvar-local dsh-emash-render--stream-attempt nil
   "Active `assistant-stream' attempt plist (:id :turn :step :next-index).")
 
+(defvar-local dsh-emash-render--stream-blocks nil
+  "Map from stream block index to (ACCUMULATED-TEXT . CLOSED-P).")
+
+(defvar-local dsh-emash-render--step-streamed-text nil
+  "Non-nil when live streaming inserted assistant text in active step.")
+
+(defvar-local dsh-emash-render--step-streamed-thought nil
+  "Non-nil when live streaming inserted reasoning in active step.")
+
 (defvar-local dsh-emash-render--stream-start nil
   "Marker at the beginning of the current streaming assistant reply.")
 
@@ -132,6 +141,9 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
         dsh-emash-render--anchor-seq 0
         dsh-emash-render--stream-revision nil
         dsh-emash-render--stream-attempt nil
+        dsh-emash-render--stream-blocks (make-hash-table :test 'equal)
+        dsh-emash-render--step-streamed-text nil
+        dsh-emash-render--step-streamed-thought nil
         dsh-emash-render--stream-start nil
         dsh-emash-render--stream-raw ""
         dsh-emash-render--stream-pending ""
@@ -244,6 +256,7 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
 (defun dsh-emash-render-user-message (text)
   "Insert user-authored TEXT with a terminal-safe `┃ ' left rail."
   (dsh-emash-render-flush-stream t)
+  (dsh-emash-render--reset-step-stream-tracking)
   (setq dsh-emash-render--thought-id nil
         dsh-emash-render--thought-text ""
         dsh-emash-render--stream-raw ""
@@ -794,6 +807,7 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
   (let ((raw-copy dsh-emash-render--stream-raw)
         (u (or usage dsh-emash-render--turn-usage)))
     (dsh-emash-render-flush-stream t)
+    (dsh-emash-render--reset-step-stream-tracking)
     (setq dsh-emash-render--busy nil
           dsh-emash-render--stream-raw ""
           dsh-emash-render--turn-usage nil
@@ -861,19 +875,48 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
 
 ;;; `assistant-stream' handling & `assistant/message' settlement
 
+(defun dsh-emash-render--reset-step-stream-tracking ()
+  "Reset per-step streaming deduplication state."
+  (setq dsh-emash-render--step-streamed-text nil
+        dsh-emash-render--step-streamed-thought nil)
+  (if (hash-table-p dsh-emash-render--stream-blocks)
+      (clrhash dsh-emash-render--stream-blocks)
+    (setq dsh-emash-render--stream-blocks (make-hash-table :test 'equal))))
+
+(defun dsh-emash-render--record-stream-delta (index kind text)
+  "Apply streaming delta TEXT of KIND (`\"text\"' or `\"reasoning\"') at INDEX."
+  (when (and (stringp text) (not (string-empty-p text)))
+    (unless (hash-table-p dsh-emash-render--stream-blocks)
+      (setq dsh-emash-render--stream-blocks (make-hash-table :test 'equal)))
+    (let* ((idx (or index 0))
+           (entry (gethash idx dsh-emash-render--stream-blocks)))
+      ;; Ignore straggler deltas once `block-end' has closed this block index.
+      (unless (cdr entry)
+        (puthash idx (cons (concat (or (car entry) "") text) nil)
+                 dsh-emash-render--stream-blocks)
+        (pcase kind
+          ("text"
+           (setq dsh-emash-render--step-streamed-text t)
+           (dsh-emash-render-assistant-chunk text))
+          ("reasoning"
+           (setq dsh-emash-render--step-streamed-thought t)
+           (dsh-emash-render-thought-chunk text)))))))
+
 (defun dsh-emash-render--replay-stream-records (records)
   "Render packed `AssistantStreamRecord[]' RECORDS (thinking then text)."
   (when (sequencep records)
     (seq-doseq (rec records)
       (pcase (dsh-emash-dsh--hash-get rec "type")
         ("reasoning-chunks"
-         (when-let* ((texts (dsh-emash-dsh--hash-get rec "texts")))
-           (seq-doseq (txt texts)
-             (dsh-emash-render-thought-chunk txt))))
+         (let ((idx (or (dsh-emash-dsh--hash-get rec "index") 0)))
+           (when-let* ((texts (dsh-emash-dsh--hash-get rec "texts")))
+             (seq-doseq (txt texts)
+               (dsh-emash-render--record-stream-delta idx "reasoning" txt)))))
         ("text-chunks"
-         (when-let* ((texts (dsh-emash-dsh--hash-get rec "texts")))
-           (seq-doseq (txt texts)
-             (dsh-emash-render-assistant-chunk txt))))
+         (let ((idx (or (dsh-emash-dsh--hash-get rec "index") 0)))
+           (when-let* ((texts (dsh-emash-dsh--hash-get rec "texts")))
+             (seq-doseq (txt texts)
+               (dsh-emash-render--record-stream-delta idx "text" txt)))))
         ("chunk"
          (when-let* ((chunk (dsh-emash-dsh--hash-get rec "chunk")))
            (dsh-emash-render--apply-stream-chunk chunk)))))))
@@ -882,19 +925,43 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
   "Apply one `assistant-stream' CHUNK object."
   (when (hash-table-p chunk)
     (let ((ctype (dsh-emash-dsh--hash-get chunk "type"))
+          (idx (or (dsh-emash-dsh--hash-get chunk "index") 0))
           (text (dsh-emash-dsh--hash-get chunk "text")))
+      (unless (hash-table-p dsh-emash-render--stream-blocks)
+        (setq dsh-emash-render--stream-blocks (make-hash-table :test 'equal)))
       (pcase ctype
+        ("block-start"
+         (unless (gethash idx dsh-emash-render--stream-blocks)
+           (puthash idx (cons "" nil) dsh-emash-render--stream-blocks)))
         ((or "text-delta" "text")
-         (dsh-emash-render-assistant-chunk text))
+         (dsh-emash-render--record-stream-delta idx "text" text))
         ((or "reasoning-delta" "reasoning")
-         (dsh-emash-render-thought-chunk text))
+         (dsh-emash-render--record-stream-delta idx "reasoning" text))
         ("block-end"
          (when-let* ((blk (dsh-emash-dsh--hash-get chunk "block")))
-           (pcase (dsh-emash-dsh--hash-get blk "type")
-             ("text" (dsh-emash-render-assistant-chunk
-                      (dsh-emash-dsh--hash-get blk "text")))
-             ("reasoning" (dsh-emash-render-thought-chunk
-                           (dsh-emash-dsh--hash-get blk "text"))))))))))
+           (let* ((btype (dsh-emash-dsh--hash-get blk "type"))
+                  (btext (dsh-emash-dsh--hash-get blk "text"))
+                  (entry (gethash idx dsh-emash-render--stream-blocks)))
+             (unless (cdr entry)
+               (let* ((prev (or (car entry) ""))
+                      ;; `block-end' carries the complete assembled block, not a
+                      ;; delta; emit only unstreamed text (e.g. delta-less feeds).
+                      (tail (cond
+                             ((not (stringp btext)) nil)
+                             ((string-empty-p prev) btext)
+                             ((string-prefix-p prev btext)
+                              (substring btext (length prev)))
+                             (t nil))))
+                 (puthash idx (cons (if (stringp btext) btext prev) t)
+                          dsh-emash-render--stream-blocks)
+                 (when (and (stringp tail) (not (string-empty-p tail)))
+                   (pcase btype
+                     ("text"
+                      (setq dsh-emash-render--step-streamed-text t)
+                      (dsh-emash-render-assistant-chunk tail))
+                     ("reasoning"
+                      (setq dsh-emash-render--step-streamed-thought t)
+                      (dsh-emash-render-thought-chunk tail)))))))))))))
 
 (defun dsh-emash-render-handle-assistant-stream (frame)
   "Handle one `assistant-stream' FRAME (`start' / `chunk' / `end')."
@@ -913,6 +980,7 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
         (setq dsh-emash-render--stream-revision rev)
         (pcase type
           ("start"
+           (dsh-emash-render--reset-step-stream-tracking)
            (setq dsh-emash-render--busy t
                  dsh-emash-render--stream-attempt
                  (list :id aid
@@ -921,17 +989,22 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
                        :next-index 0))
            (force-mode-line-update))
           ("chunk"
-           (when dsh-emash-render--stream-attempt
-             (cl-incf (plist-get dsh-emash-render--stream-attempt :next-index)))
-           (dsh-emash-render--apply-stream-chunk
-            (dsh-emash-dsh--hash-get frame "chunk")))
+           (when (and dsh-emash-render--stream-attempt
+                      (or (null aid)
+                          (equal aid (plist-get dsh-emash-render--stream-attempt :id))))
+             (cl-incf (plist-get dsh-emash-render--stream-attempt :next-index))
+             (dsh-emash-render--apply-stream-chunk
+              (dsh-emash-dsh--hash-get frame "chunk"))))
           ("end"
-           (let ((okind (dsh-emash-dsh--hash-get
-                         (dsh-emash-dsh--hash-get frame "outcome")
-                         "kind")))
-             (when (equal okind "abandoned")
-               (dsh-emash-render-flush-stream t))
-             (setq dsh-emash-render--stream-attempt nil))))))))
+           (when (and dsh-emash-render--stream-attempt
+                      (or (null aid)
+                          (equal aid (plist-get dsh-emash-render--stream-attempt :id))))
+             (let ((okind (dsh-emash-dsh--hash-get
+                           (dsh-emash-dsh--hash-get frame "outcome")
+                           "kind")))
+               (when (equal okind "abandoned")
+                 (dsh-emash-render-flush-stream t))
+               (setq dsh-emash-render--stream-attempt nil)))))))))
 
 (defun dsh-emash-render--extract-stream-reasoning (records)
   "Extract concatenated reasoning text from `AssistantStreamRecord[]' RECORDS."
@@ -989,6 +1062,7 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
           (setq dsh-emash-render--anchor-seq seq))
         (pcase type
           ("turn/start"
+           (dsh-emash-render--reset-step-stream-tracking)
            (setq dsh-emash-render--busy t
                  dsh-emash-render--turn-usage nil
                  dsh-emash-render--stream-raw "")
@@ -1036,27 +1110,28 @@ Press `C-u C-c C-r' in a chat buffer to load full history."
                                 ((not (string-empty-p reasoning)) reasoning)
                                 ((not (string-empty-p thought)) thought)
                                 (t stream-think)))
-                    (already-streamed
-                     (or (and (markerp dsh-emash-render--stream-start)
+                    (already-streamed-text
+                     (or dsh-emash-render--step-streamed-text
+                         (and (markerp dsh-emash-render--stream-start)
                               (marker-buffer dsh-emash-render--stream-start))
-                         (not (string-empty-p dsh-emash-render--stream-pending)))))
-               (when (and (not already-streamed)
-                          (not (string-empty-p all-think))
-                          (string-empty-p dsh-emash-render--thought-text))
+                         (not (string-empty-p dsh-emash-render--stream-pending))))
+                    (already-streamed-think
+                     (or dsh-emash-render--step-streamed-thought
+                         (not (string-empty-p dsh-emash-render--thought-text)))))
+               (when (and (not already-streamed-think)
+                          (not (string-empty-p all-think)))
                  (dsh-emash-render-thought-chunk all-think))
-               (when (and (not already-streamed) (not (string-empty-p text)))
+               (when (and (not already-streamed-text) (not (string-empty-p text)))
                  (dsh-emash-render-assistant-chunk text))
                (when (not (string-empty-p text))
                  (setq dsh-emash-render--stream-raw text))
+               (dsh-emash-render--reset-step-stream-tracking)
                (dsh-emash-render-flush-stream t))))
           ("assistant/attempt"
-           (when (hash-table-p data)
-             (when (and (not (and (markerp dsh-emash-render--stream-start)
-                                  (marker-buffer dsh-emash-render--stream-start)))
-                        (string-empty-p dsh-emash-render--stream-pending))
-               (dsh-emash-render--replay-stream-records
-                (dsh-emash-dsh--hash-get data "stream")))
-             (dsh-emash-render-flush-stream t)))
+           ;; Diagnostic record for failed/abandoned attempts; do not replay
+           ;; duplicate text into the transcript, just settle any open stream.
+           (dsh-emash-render--reset-step-stream-tracking)
+           (dsh-emash-render-flush-stream t))
           ("tool/call"
            (when (hash-table-p data)
              (dsh-emash-render-tool-call data)))
@@ -1211,17 +1286,24 @@ Returns (HIDDEN-TURNS . KEPT-EVENTS)."
                 (max dsh-emash-render--anchor-seq cursor))))
       ;; Replay active mid-stream attempt if any
       (when-let* ((astream (dsh-emash-dsh--hash-get snapshot "assistantStream")))
-        (setq dsh-emash-render--stream-revision
-              (dsh-emash-dsh--hash-get astream "revision"))
-        (when-let* ((active (dsh-emash-dsh--hash-get astream "activeAttempt")))
-          (setq dsh-emash-render--busy t
-                dsh-emash-render--stream-attempt
-                (list :id (dsh-emash-dsh--hash-get active "attemptId")
-                      :turn (dsh-emash-dsh--hash-get active "turn")
-                      :step (dsh-emash-dsh--hash-get active "step")
-                      :next-index (or (dsh-emash-dsh--hash-get active "nextIndex") 0)))
-          (dsh-emash-render--replay-stream-records
-           (dsh-emash-dsh--hash-get active "stream"))))
+        (let ((prev-rev dsh-emash-render--stream-revision)
+              (prev-aid (plist-get dsh-emash-render--stream-attempt :id))
+              (new-rev (dsh-emash-dsh--hash-get astream "revision")))
+          (setq dsh-emash-render--stream-revision new-rev)
+          (when-let* ((active (dsh-emash-dsh--hash-get astream "activeAttempt")))
+            (let ((aid (dsh-emash-dsh--hash-get active "attemptId")))
+              (setq dsh-emash-render--busy t
+                    dsh-emash-render--stream-attempt
+                    (list :id aid
+                          :turn (dsh-emash-dsh--hash-get active "turn")
+                          :step (dsh-emash-dsh--hash-get active "step")
+                          :next-index (or (dsh-emash-dsh--hash-get active "nextIndex") 0)))
+              (unless (and aid (equal aid prev-aid)
+                           (integerp prev-rev) (integerp new-rev)
+                           (<= new-rev prev-rev))
+                (dsh-emash-render--reset-step-stream-tracking)
+                (dsh-emash-render--replay-stream-records
+                 (dsh-emash-dsh--hash-get active "stream")))))))
       ;; Apply snapshot projections
       (when-let* ((projs (dsh-emash-dsh--hash-get snapshot "projections"))
                   (vals (dsh-emash-dsh--hash-get projs "values")))
