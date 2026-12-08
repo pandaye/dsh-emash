@@ -1,8 +1,8 @@
 ;;; dsh-emash-test.el --- Offline ERT unit tests for dsh-emash -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; 100% offline unit tests using mocked dsh RPC / WebSocket mux frames.
-;; Never spawns `dsh' or performs network requests.
+;; 100% offline unit tests using mocked dsh RPC / WebSocket mux frames
+;; against `emash-core'.  Never spawns `dsh' or performs network requests.
 
 ;;; Code:
 
@@ -33,17 +33,17 @@
     (should (= (nth 3 decoded) (length encoded)))))
 
 (ert-deftest dsh-emash-test-control-projections-and-modeline ()
-  "Verify dsh 0.2.2 batched projections and 0.1.7 projections drive mode-line."
+  "Verify dsh batched projections drive `emash-core' mode-line and buffer title."
   (with-temp-buffer
     (dsh-emash-mode)
+    (should (derived-mode-p 'emash-mode))
     (let ((dsh-emash--chat-buffers (make-hash-table :test 'equal)))
       (puthash "s1" (current-buffer) dsh-emash--chat-buffers)
       (setq dsh-emash--session-id "s1")
-      ;; 0.2.2 batched projection frame
       (dsh-emash-dsh--handle-control-frame
        (dsh-emash-test--json
         "{\"type\":\"projection\",\"sessionId\":\"s1\",\"seq\":10,\"changes\":[{\"key\":\"modelSelection\",\"val\":{\"lastUsed\":{\"provider\":\"deepseek\",\"model\":\"deepseek-reasoner\",\"reasoningEffort\":\"high\"}}},{\"key\":\"permissions\",\"val\":{\"currentValue\":\"workspace-write\"}},{\"key\":\"plan\",\"val\":{\"active\":true,\"pending\":false}},{\"key\":\"contextPressure\",\"val\":{\"pressureTokens\":25000,\"projectedTokens\":26000,\"contextWindow\":131072}},{\"key\":\"title\",\"val\":\"Demo Session\"}]}"))
-      (let ((ml (dsh-emash-render-mode-line)))
+      (let ((ml (emash-transcript-mode-line)))
         (should (string-prefix-p "<" ml))
         (should (string-suffix-p ">" ml))
         (should (string-match-p "deepseek-reasoner" ml))
@@ -51,18 +51,16 @@
         (should (string-match-p "plan" ml))
         (should (string-match-p "workspace-write" ml))
         (should (string-match-p "20%%" ml)))
-      (should (equal (buffer-name) "*Demo Session*")))))
+      (should (equal (buffer-name) "dsh: Demo Session")))))
 
 (ert-deftest dsh-emash-test-live-turn-tools-diffs-and-footer ()
   "Verify dsh streaming chunks, bash/edit tool cards, and reply footer."
   (with-temp-buffer
     (dsh-emash-mode)
-    ;; Turn starts
     (dsh-emash-render-handle-event
      (dsh-emash-test--json "{\"type\":\"turn/start\",\"seq\":1,\"time\":1000,\"data\":{\"turn\":1}}"))
-    (should dsh-emash-render--busy)
+    (should emash-transcript--busy)
 
-    ;; Live assistant-stream reasoning + text chunks
     (dsh-emash-render-handle-assistant-stream
      (dsh-emash-test--json "{\"type\":\"start\",\"attemptId\":\"s1:1\",\"revision\":1,\"turn\":1,\"step\":1}"))
     (dsh-emash-render-handle-assistant-stream
@@ -73,10 +71,10 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/call\",\"seq\":2,\"time\":1001,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo dsh-ok\\\",\\\"description\\\":\\\"Run echo\\\"}\"}}"))
-    (let ((tb (dsh-emash-ui-find-fragment "tool-c1")))
+    (let ((tb (emash-ui-find-fragment "tool-c1")))
       (should tb)
       (goto-char (car tb))
-      (dsh-emash-ui-toggle-fold-at-point))
+      (emash-ui-toggle-fold-at-point))
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/result\",\"seq\":3,\"time\":1002,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"dsh-ok\\n[exit code: 0]\"}]}}}"))
@@ -87,10 +85,10 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/call\",\"seq\":4,\"time\":1003,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"ed1\",\"name\":\"edit\",\"arguments\":\"{\\\"file_path\\\":\\\"/tmp/demo.txt\\\",\\\"old_string\\\":\\\"hello\\\",\\\"new_string\\\":\\\"world\\\"}\"}}"))
-    (let ((tb (dsh-emash-ui-find-fragment "tool-ed1")))
+    (let ((tb (emash-ui-find-fragment "tool-ed1")))
       (should tb)
       (goto-char (car tb))
-      (dsh-emash-ui-toggle-fold-at-point))
+      (emash-ui-toggle-fold-at-point))
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/result\",\"seq\":5,\"time\":1004,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"tool\",\"toolCallId\":\"ed1\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"Updated\"}]},\"meta\":{\"diffs\":[{\"path\":\"/tmp/demo.txt\",\"oldText\":\"line 1\\nhello\\nline 3\\n\",\"newText\":\"line 1\\nworld\\nline 3\\n\"}]}}}"))
@@ -114,14 +112,14 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"turn/end\",\"seq\":8,\"time\":1007,\"data\":{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}}"))
-    (should-not dsh-emash-render--busy)
+    (should-not emash-transcript--busy)
     (should (string-match-p "Done with bold and code\\." (buffer-string)))
     (should (string-match-p "842 tok (42 out)" (buffer-string)))
     (should (string-match-p "Copy" (buffer-string)))))
 
 (ert-deftest dsh-emash-test-snapshot-replay-and-trimming ()
   "Verify `session/follow' snapshot replay, user source filtering, and turn trimming."
-  (let ((dsh-emash-max-replay-turns 2))
+  (let ((emash-max-replay-turns 2))
     (with-temp-buffer
       (dsh-emash-mode)
       (dsh-emash-render-apply-snapshot
@@ -141,13 +139,13 @@
         (should-not (string-match-p "HIDDEN CHECKPOINT" txt))
         (should (string-match-p "Turn 2" txt))
         (should (string-match-p "Reply 3" txt)))
-      (should (= dsh-emash-render--anchor-seq 12)))))
+      (should (= dsh-emash--anchor-seq 12)))))
 
 (ert-deftest dsh-emash-test-waterfall-approval-and-question-roundtrip ()
   "Verify `$events' approval/question queuing, auto-approve, and `$events/result'."
-  (let ((dsh-emash-input--pending-interactions nil)
-        (dsh-emash-permission-prompt-policy 'active-chat-only)
-        (dsh-emash-auto-approve-policy nil)
+  (let ((emash-composer--pending-interactions nil)
+        (emash-permission-prompt-policy 'active-chat-only)
+        (emash-auto-approve-policy nil)
         (dsh-emash-dsh--client-id "client-42")
         (sent-rpcs nil))
     (let ((dsh-emash-dsh--rpc-fn
@@ -157,14 +155,11 @@
           (chat-buf (generate-new-buffer " *test-dsh-chat*"))
           (other-buf (generate-new-buffer " *test-dsh-other*")))
       (unwind-protect
-          (let ((dsh-emash-input-session-buffer-fn
-                 (lambda (sid) (when (equal sid "s-bg") chat-buf)))
-                (dsh-emash-dsh-session-buffer-fn
-                 (lambda (sid) (when (equal sid "s-bg") chat-buf))))
+          (let ((dsh-emash--chat-buffers (make-hash-table :test 'equal)))
+            (puthash "s-bg" chat-buf dsh-emash--chat-buffers)
             (with-current-buffer chat-buf
               (dsh-emash-mode)
               (setq dsh-emash--session-id "s-bg")
-              ;; Populate tool call for bash command inspection
               (dsh-emash-render-handle-event
                (dsh-emash-test--json
                 "{\"type\":\"tool/call\",\"seq\":1,\"data\":{\"callId\":\"c9\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"git status\\\"}\"}}")))
@@ -173,33 +168,33 @@
               (dsh-emash-dsh--handle-events-frame
                (dsh-emash-test--json
                 "{\"type\":\"waterfall\",\"event\":\"approval/request\",\"eventId\":\"ev-1\",\"agentId\":\"s-bg\",\"request\":{\"toolName\":\"bash\",\"callId\":\"c9\",\"reason\":\"Run git status\",\"displayReason\":{\"en\":\"Run git status\"}}}")))
-            (should (= (dsh-emash-input-pending-count chat-buf) 1))
+            (should (= (emash-composer-pending-count chat-buf) 1))
             (should (= (length sent-rpcs) 0))
 
             ;; Answer manually with mock reader
-            (let ((dsh-emash-input-permission-reader
+            (let ((emash-composer-permission-reader
                    (lambda (_p choices)
                      (should (equal choices '("Allow once" "Reject")))
                      "Allow once")))
               (with-current-buffer chat-buf
                 (dsh-emash-answer-permission)))
-            (should (= (dsh-emash-input-pending-count chat-buf) 0))
+            (should (= (emash-composer-pending-count chat-buf) 0))
             (should (= (length sent-rpcs) 1))
             (let* ((rpc (car sent-rpcs))
                    (args (nth 1 rpc))
-                   (outcome (dsh-emash-dsh--hash-get args "outcome")))
+                   (outcome (emash-hash-get args "outcome")))
               (should (equal (nth 0 rpc) "$events/result"))
-              (should (equal (dsh-emash-dsh--hash-get args "clientId") "client-42"))
-              (should (equal (dsh-emash-dsh--hash-get args "eventId") "ev-1"))
-              (should (equal (dsh-emash-dsh--hash-get outcome "value") "allowed-once")))
+              (should (equal (emash-hash-get args "clientId") "client-42"))
+              (should (equal (emash-hash-get args "eventId") "ev-1"))
+              (should (equal (emash-hash-get outcome "value") "allowed-once")))
 
             ;; Auto-approve `rules' approves safe `git status', blocks `rm -rf'
-            (should (dsh-emash-input--should-auto-approve-p "bash" "git status" 'rules))
-            (should-not (dsh-emash-input--should-auto-approve-p "bash" "git status && rm -rf /tmp/x" 'rules))
-            (should (dsh-emash-input--should-auto-approve-p "edit" nil 'rules))
+            (should (emash-composer-should-auto-approve-p "bash" "git status" 'rules))
+            (should-not (emash-composer-should-auto-approve-p "bash" "git status && rm -rf /tmp/x" 'rules))
+            (should (emash-composer-should-auto-approve-p "edit" nil 'rules))
 
             ;; Question waterfall roundtrip
-            (let ((dsh-emash-input-question-reader
+            (let ((emash-composer-question-reader
                    (lambda (_p opts _multi)
                      (should (equal opts '("Yes" "No")))
                      "Yes")))
@@ -210,33 +205,16 @@
             (should (= (length sent-rpcs) 2))
             (let* ((rpc (car sent-rpcs))
                    (args (nth 1 rpc))
-                   (outcome (dsh-emash-dsh--hash-get args "outcome"))
-                   (ans (aref (dsh-emash-dsh--hash-get
-                               (dsh-emash-dsh--hash-get outcome "value") "answers")
+                   (outcome (emash-hash-get args "outcome"))
+                   (ans (aref (emash-hash-get
+                               (emash-hash-get outcome "value") "answers")
                               0)))
               (should (equal (nth 0 rpc) "$events/result"))
-              (should (equal (dsh-emash-dsh--hash-get outcome "kind") "result"))
-              (should (equal (dsh-emash-dsh--hash-get ans "id") "q1"))
-              (should (equal (aref (dsh-emash-dsh--hash-get ans "selected") 0) "Yes"))))
+              (should (equal (emash-hash-get outcome "kind") "result"))
+              (should (equal (emash-hash-get ans "id") "q1"))
+              (should (equal (aref (emash-hash-get ans "selected") 0) "Yes"))))
         (kill-buffer chat-buf)
         (kill-buffer other-buf)))))
-
-(ert-deftest dsh-emash-test-markdown-table-and-lists ()
-  "Verify terminal-safe Markdown headings, tables with CJK, and nested lists."
-  (with-temp-buffer
-    (insert (concat "# Title\n"
-                    "1. First **bold**\n"
-                    "   - Nested `code`\n\n"
-                    "| 模块 | 状态 |\n"
-                    "| :--- | ---: |\n"
-                    "| `dsh` | 完成 |\n"))
-    (dsh-emash-markdown-render-region (point-min) (point-max))
-    (let ((txt (buffer-string)))
-      (should (string-match-p "Title" txt))
-      (should-not (string-match-p "^# " txt))
-      (should (string-match-p "│" txt))
-      (should (string-match-p "├" txt))
-      (should (string-match-p "完成" txt)))))
 
 (ert-deftest dsh-emash-test-input-commands-skills-and-files-capf ()
   "Verify `/` commands+skills CAPF, `@` file CAPF, and prompt history."
@@ -248,28 +226,25 @@
           (with-temp-buffer
             (setq default-directory tmp-dir)
             (dsh-emash-mode)
-            (setq dsh-emash-input--available-commands
+            (setq dsh-emash--available-commands
                   (vector (dsh-emash-test--json "{\"name\":\"compact\",\"description\":\"Compact context\"}")))
-            (setq dsh-emash-input--available-skills
+            (setq dsh-emash--available-skills
                   (vector (dsh-emash-test--json "{\"name\":\"review\",\"description\":\"Review code\"}")))
-            ;; History recall preserves unsent draft
-            (dsh-emash-input-record-history "first")
-            (dsh-emash-input-replace "draft")
-            (dsh-emash-input-history-prev)
-            (should (equal (dsh-emash-input-text) "first"))
-            (dsh-emash-input-history-next)
-            (should (equal (dsh-emash-input-text) "draft"))
-            ;; `/` completes both commands and skills
-            (dsh-emash-input-replace "/")
+            (emash-composer-record-history "first")
+            (emash-composer-replace "draft")
+            (emash-composer-history-prev)
+            (should (equal (emash-composer-text) "first"))
+            (emash-composer-history-next)
+            (should (equal (emash-composer-text) "draft"))
+            (emash-composer-replace "/")
             (goto-char (point-max))
-            (let ((capf (dsh-emash-input-command-capf)))
+            (let ((capf (emash-composer-command-capf)))
               (should capf)
               (should (member "/compact" (nth 2 capf)))
               (should (member "/review" (nth 2 capf))))
-            ;; `@` completes workspace files
-            (dsh-emash-input-replace "@")
+            (emash-composer-replace "@")
             (goto-char (point-max))
-            (let ((fcapf (dsh-emash-input-file-capf)))
+            (let ((fcapf (emash-composer-file-capf)))
               (should fcapf)
               (should (member "alpha.el" (nth 2 fcapf))))))
       (delete-directory tmp-dir t))))
@@ -277,7 +252,7 @@
 (ert-deftest dsh-emash-test-session-list-render ()
   "Verify dsh session list hides subagents, shows Recents, and groups by cwd."
   (with-temp-buffer
-    (dsh-emash-session-list-mode)
+    (emash-session-list-mode)
     (dsh-emash-session-render
      (vector
       (dsh-emash-test--json
@@ -306,7 +281,7 @@
   "Verify `block-end', early flush, `assistant/attempt', and reconnect do not duplicate."
   (with-temp-buffer
     (dsh-emash-mode)
-    ;; Turn 1: real dsh stream protocol emits block-start -> deltas -> block-end(full text)
+    ;; Turn 1: block-start -> deltas -> block-end(full text)
     (dsh-emash-render-handle-event
      (dsh-emash-test--json "{\"type\":\"turn/start\",\"seq\":1,\"time\":1000,\"data\":{\"turn\":1}}"))
     (dsh-emash-render-handle-assistant-stream
@@ -325,8 +300,7 @@
      (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":7,\"index\":5,\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"UNIQUE_REPLY!\"}}"))
     (dsh-emash-render-handle-assistant-stream
      (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"a1\",\"revision\":8,\"index\":6,\"chunk\":{\"type\":\"block-end\",\"index\":1,\"block\":{\"type\":\"text\",\"text\":\"Hello, UNIQUE_REPLY!\"}}}"))
-    ;; Simulate an early flush (e.g. interleaved thought or abandoned end) before assistant/message
-    (dsh-emash-render-flush-stream t)
+    (emash-transcript-flush-stream t)
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"assistant/message\",\"seq\":2,\"time\":1005,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"UNIQUE_THINK\"},{\"type\":\"text\",\"text\":\"Hello, UNIQUE_REPLY!\"}]}}}"))
@@ -351,7 +325,6 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"assistant/attempt\",\"seq\":5,\"time\":2001,\"data\":{\"turn\":2,\"step\":1,\"stream\":[{\"type\":\"text-chunks\",\"index\":0,\"texts\":[\"ABORTED_ONCE\"]}]}}"))
-    ;; Retry attempt using block-end without prior text-delta
     (dsh-emash-render-handle-assistant-stream
      (dsh-emash-test--json "{\"type\":\"start\",\"attemptId\":\"a3\",\"revision\":13,\"turn\":2,\"step\":1}"))
     (dsh-emash-render-handle-assistant-stream

@@ -1,8 +1,8 @@
 ;;; dsh-emash-dsh.el --- HTTP RPC, auth, and WebSocket mux client for dsh -*- lexical-binding: t; -*-
 
 ;; Author: dsh-emash contributors
-;; Version: 0.1.0
-;; Package-Requires: ((emacs "28.1"))
+;; Version: 0.2.0
+;; Package-Requires: ((emacs "28.1") (emash-core "0.1.0"))
 ;; Keywords: tools, ai, dsh
 
 ;;; Commentary:
@@ -21,6 +21,7 @@
 (require 'subr-x)
 (require 'url)
 (require 'url-parse)
+(require 'emash-core)
 
 (defgroup dsh-emash nil
   "TUI-friendly Emacs client for DeepSeek Harness (dsh)."
@@ -148,24 +149,8 @@ Leave nil for a managed server (captured from `*dsh-emash-server*')."
 
 ;;; JSON & URL helpers
 
-(defun dsh-emash-dsh--hash-get (obj key &optional default)
-  "Fetch string/symbol KEY from hash-table or alist OBJ, or return DEFAULT."
-  (cond
-   ((hash-table-p obj)
-    (gethash key obj default))
-   ((consp obj)
-    (let* ((sym (if (symbolp key) key (intern key)))
-           (str (if (stringp key) key (symbol-name key)))
-           (cell (or (assq sym obj) (assoc str obj))))
-      (if cell (cdr cell) default)))
-   (t default)))
-
-(defun dsh-emash-dsh--ht (&rest kvs)
-  "Build a string-keyed hash-table from alternating KEY VAL pairs in KVS."
-  (let ((ht (make-hash-table :test 'equal)))
-    (while kvs
-      (puthash (pop kvs) (pop kvs) ht))
-    ht))
+(defalias 'dsh-emash-dsh--hash-get #'emash-hash-get)
+(defalias 'dsh-emash-dsh--ht #'emash-ht)
 
 (defun dsh-emash-dsh--next-id (prefix)
   "Return a unique ID string prefixed with PREFIX."
