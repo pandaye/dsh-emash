@@ -71,10 +71,8 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/call\",\"seq\":2,\"time\":1001,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo dsh-ok\\\",\\\"description\\\":\\\"Run echo\\\"}\"}}"))
-    (let ((tb (emash-ui-find-fragment "tool-c1")))
-      (should tb)
-      (goto-char (car tb))
-      (emash-ui-toggle-fold-at-point))
+    ;; The newest card is auto-expanded, no manual toggle needed.
+    (should (emash-ui-find-fragment "tool-c1"))
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/result\",\"seq\":3,\"time\":1002,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"dsh-ok\\n[exit code: 0]\"}]}}}"))
@@ -85,10 +83,7 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/call\",\"seq\":4,\"time\":1003,\"data\":{\"turn\":1,\"step\":1,\"callId\":\"ed1\",\"name\":\"edit\",\"arguments\":\"{\\\"file_path\\\":\\\"/tmp/demo.txt\\\",\\\"old_string\\\":\\\"hello\\\",\\\"new_string\\\":\\\"world\\\"}\"}}"))
-    (let ((tb (emash-ui-find-fragment "tool-ed1")))
-      (should tb)
-      (goto-char (car tb))
-      (emash-ui-toggle-fold-at-point))
+    (should (emash-ui-find-fragment "tool-ed1"))
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"tool/result\",\"seq\":5,\"time\":1004,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"tool\",\"toolCallId\":\"ed1\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"Updated\"}]},\"meta\":{\"diffs\":[{\"path\":\"/tmp/demo.txt\",\"oldText\":\"line 1\\nhello\\nline 3\\n\",\"newText\":\"line 1\\nworld\\nline 3\\n\"}]}}}"))
@@ -268,6 +263,23 @@
       (should (string-match-p "/tmp/proj-a" txt))
       (should-not (string-match-p "sub1" txt)))))
 
+(defun dsh-emash-test--unfold-all ()
+  "Expand every collapsible fragment so folded bodies become visible again.
+`emash-core' keeps only the newest process block expanded and folds it once the
+reply or the next block starts, so assertions about body text unfold first."
+  (let ((ids nil)
+        (pos (point-min)))
+    (while (< pos (point-max))
+      (let* ((state (get-text-property pos 'emash-fragment-state))
+             (id (and state (plist-get state :id)))
+             (next (or (next-single-property-change pos 'emash-block-id)
+                       (point-max))))
+        (when (and id (not (member id ids)))
+          (push id ids))
+        (setq pos next)))
+    (dolist (id (nreverse ids))
+      (emash-ui-set-fold id nil))))
+
 (defun dsh-emash-test--count-occurrences (needle haystack)
   "Return number of non-overlapping occurrences of NEEDLE in HAYSTACK."
   (let ((count 0)
@@ -309,6 +321,7 @@
     (dsh-emash-render-handle-event
      (dsh-emash-test--json "{\"type\":\"turn/end\",\"seq\":3,\"time\":1006,\"data\":{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}}"))
 
+    (dsh-emash-test--unfold-all)
     (let ((txt (buffer-string)))
       (should (= (dsh-emash-test--count-occurrences "Hello, UNIQUE_REPLY!" txt) 1))
       (should (= (dsh-emash-test--count-occurrences "UNIQUE_THINK" txt) 1)))

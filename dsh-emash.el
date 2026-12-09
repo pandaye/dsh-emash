@@ -266,9 +266,13 @@ Set to nil to keep the model/server default."
                    ((stringp path) (abbreviate-file-name path))
                    ((stringp query) query)
                    (t nil)))
+         ;; Keep the whole summary on one line: `emash-core' truncates the
+         ;; header at render time so it can follow the window width.
          (title (if (and summary (not (string-empty-p summary)))
-                    (format "%s  %s" pretty-name
-                            (truncate-string-to-width summary 68 nil nil "…"))
+                    (format "%s  %s"
+                            pretty-name
+                            (replace-regexp-in-string
+                             "[ \t\n\r]+" " " (string-trim summary)))
                   pretty-name)))
     (cons title (and (stringp path) path))))
 
