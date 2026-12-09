@@ -1178,6 +1178,8 @@ Set to nil to keep the model/server default."
   (with-current-buffer buf
     (setq default-directory (file-name-as-directory (expand-file-name cwd))
           dsh-emash--session-id session-id
+          emash-chat--backend "dsh"
+          emash-chat--session-id session-id
           emash-transcript--title title)
     (puthash session-id buf dsh-emash--chat-buffers)))
 
@@ -1484,8 +1486,8 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
 
 ;;; Session list (`*dsh-emash-sessions*')
 
-(defun dsh-emash-session-render (sessions)
-  "Render dsh SESSIONS sequence into `*dsh-emash-sessions*'."
+(defun dsh-emash--normalize-sessions (sessions)
+  "Convert dsh SESSIONS sequence into normalized `emash-session' plists."
   (let ((items nil))
     (when (sequencep sessions)
       (seq-doseq (s sessions)
@@ -1501,10 +1503,14 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
                         :updated (emash-hash-get s "updatedAt")
                         :running (eq (emash-hash-get s "running") t))
                   items)))))
-    (emash-session-render
-     (nreverse items)
-     :heading "dsh-emash Sessions"
-     :help "   [RET: open  c: new  r: rename  a: archive  w: web  g: refresh  q: quit]\n")))
+    (nreverse items)))
+
+(defun dsh-emash-session-render (sessions)
+  "Render dsh SESSIONS sequence into `*dsh-emash-sessions*'."
+  (emash-session-render
+   (dsh-emash--normalize-sessions sessions)
+   :heading "dsh-emash Sessions"
+   :help "   [RET: open  c: new  r: rename  a: archive  w: web  g: refresh  q: quit]\n"))
 
 (defun dsh-emash-session-rename-at-point ()
   "Rename the dsh session on the current line."
@@ -1690,6 +1696,44 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
     (when (and (derived-mode-p 'dsh-emash-mode) dsh-emash--session-id)
       (dsh-emash-reload-session))
     (message "Reloaded dsh-emash from %s" dir)))
+
+;;; `emash-ibuffer' backend registration
+
+(defun dsh-emash--ibuffer-list (_cwd callback)
+  "Fetch normalized dsh sessions and pass to CALLBACK."
+  (dsh-emash-dsh-ensure
+   (lambda (ok err)
+     (if (not ok)
+         (funcall callback nil (dsh-emash-dsh-error-message err))
+       (dsh-emash-dsh-session-list
+        (lambda (list-ok res)
+          (if list-ok
+              (funcall callback t
+                       (dsh-emash--normalize-sessions
+                        (emash-hash-get res "items")))
+            (funcall callback nil (dsh-emash-dsh-error-message res)))))))))
+
+(emash-ibuffer-register-backend
+ "dsh"
+ :label "dsh"
+ :mode 'dsh-emash-mode
+ :list-fn #'dsh-emash--ibuffer-list
+ :open-fn #'dsh-emash-open-session
+ :new-fn #'dsh-emash-new-session
+ :rename-fn (lambda (sid title callback)
+              (dsh-emash-dsh-session-rename
+               sid title
+               (lambda (ok val)
+                 (funcall callback ok (unless ok (dsh-emash-dsh-error-message val))))))
+ :archive-fn (lambda (sid callback)
+               (dsh-emash-dsh-archive-session
+                sid
+                (lambda (ok val)
+                  (funcall callback ok (unless ok (dsh-emash-dsh-error-message val))))))
+ :model-fn (lambda (buf)
+             (with-current-buffer buf
+               (and dsh-emash--model-selection
+                    (emash-hash-get dsh-emash--model-selection "model")))))
 
 (provide 'dsh-emash)
 ;;; dsh-emash.el ends here

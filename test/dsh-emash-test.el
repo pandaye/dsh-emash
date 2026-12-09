@@ -339,5 +339,29 @@
       (should (= (dsh-emash-test--count-occurrences "ABORTED_ONCE" txt) 1))
       (should (= (dsh-emash-test--count-occurrences "BLOCK_END_ONLY" txt) 1)))))
 
+(ert-deftest dsh-emash-test-ibuffer-registration-and-normalization ()
+  "Verify `dsh' registers in `emash-ibuffer', normalizes items, and binds session."
+  (let ((spec (cdr (assoc "dsh" emash-ibuffer-backends))))
+    (should spec)
+    (should (eq (plist-get spec :mode) 'dsh-emash-mode))
+    (should (functionp (plist-get spec :rename-fn)))
+    (should (functionp (plist-get spec :archive-fn)))
+    (let ((items (dsh-emash--normalize-sessions
+                  (vector
+                   (dsh-emash-test--json
+                    "{\"sessionId\":\"d1\",\"cwd\":\"/tmp/p\",\"running\":true,\"updatedAt\":1764732741000,\"projections\":{\"values\":{\"title\":\"Live Title\"}}}")
+                   (dsh-emash-test--json
+                    "{\"sessionId\":\"sub-1\",\"cwd\":\"/tmp/p\",\"origin\":\"subagent\"}")))))
+      (should (= (length items) 1))
+      (should (equal (plist-get (car items) :id) "d1"))
+      (should (equal (plist-get (car items) :title) "Live Title"))
+      (should (eq (plist-get (car items) :running) t)))
+    (with-temp-buffer
+      (dsh-emash-mode)
+      (dsh-emash--bind-session (current-buffer) "d1" "/tmp/p" "Live Title")
+      (should (equal emash-chat--backend "dsh"))
+      (should (equal emash-chat--session-id "d1"))
+      (remhash "d1" dsh-emash--chat-buffers))))
+
 (provide 'dsh-emash-test)
 ;;; dsh-emash-test.el ends here
