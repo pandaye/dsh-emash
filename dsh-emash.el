@@ -1496,11 +1496,13 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
         (unless (equal (emash-hash-get s "origin") "subagent")
           (let* ((projs (emash-hash-get s "projections"))
                  (vals (and (hash-table-p projs) (emash-hash-get projs "values")))
-                 (title (or (and (hash-table-p vals) (emash-hash-get vals "title"))
-                            (emash-hash-get s "title")
-                            "Untitled")))
+                 (title (seq-find #'stringp
+                                  (list (emash-hash-get vals "title")
+                                        (emash-hash-get s "title"))
+                                  "Untitled"))
+                 (cwd (emash-hash-get s "cwd")))
             (push (list :id (or (emash-hash-get s "sessionId") "")
-                        :cwd (or (emash-hash-get s "cwd") "")
+                        :cwd (if (stringp cwd) cwd "")
                         :title title
                         :updated (emash-hash-get s "updatedAt")
                         :running (eq (emash-hash-get s "running") t))

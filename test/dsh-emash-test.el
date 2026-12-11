@@ -255,11 +255,14 @@
       (dsh-emash-test--json
        "{\"sessionId\":\"sub1\",\"cwd\":\"/tmp/proj-a\",\"origin\":\"subagent\",\"updatedAt\":1764732742000}")
       (dsh-emash-test--json
-       "{\"sessionId\":\"s2\",\"cwd\":\"/tmp/proj-b\",\"running\":false,\"updatedAt\":\"2026-12-02T01:10:00Z\",\"title\":\"Beta\"}")))
+       "{\"sessionId\":\"s2\",\"cwd\":\"/tmp/proj-b\",\"running\":false,\"updatedAt\":\"2026-12-02T01:10:00Z\",\"title\":\"Beta\",\"projections\":{\"values\":{\"title\":null}}}")
+      (dsh-emash-test--json
+       "{\"sessionId\":\"s3\",\"cwd\":null,\"title\":null}")))
     (let ((txt (buffer-string)))
       (should (string-match-p "Recents" txt))
       (should (string-match-p "Alpha" txt))
       (should (string-match-p "Beta" txt))
+      (should (string-match-p "Untitled" txt))
       (should (string-match-p "/tmp/proj-a" txt))
       (should-not (string-match-p "sub1" txt)))))
 
