@@ -712,10 +712,10 @@ Set to nil to keep the model/server default."
                  (emash-transcript-thought-chunk all-think))
                (when (and (not already-streamed-text) (not (string-empty-p text)))
                  (emash-transcript-assistant-chunk text))
-               (when (not (string-empty-p text))
-                 (setq emash-transcript--stream-raw text))
                (dsh-emash--reset-step-stream-tracking)
-               (emash-transcript-flush-stream t))))
+               (emash-transcript-flush-stream t)
+               (unless (string-empty-p text)
+                 (setq emash-transcript--stream-raw text)))))
           ("assistant/attempt"
            ;; Diagnostic record for failed/abandoned attempts; do not replay
            ;; duplicate text into the transcript, just settle any open stream.

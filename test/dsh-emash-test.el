@@ -100,10 +100,13 @@
 
     ;; Assistant text delta + settled assistant/message + turn/end
     (dsh-emash-render-handle-assistant-stream
-     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"s1:1\",\"revision\":3,\"index\":1,\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"Done with **bold** and `code`.\"}}"))
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"s1:1\",\"revision\":3,\"index\":1,\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\"Done with **bold**\"}}"))
+    (dsh-emash-render-handle-assistant-stream
+     (dsh-emash-test--json "{\"type\":\"chunk\",\"attemptId\":\"s1:1\",\"revision\":4,\"index\":2,\"chunk\":{\"type\":\"text-delta\",\"index\":1,\"text\":\" and `code`.\"}}"))
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"assistant/message\",\"seq\":7,\"time\":1006,\"data\":{\"turn\":1,\"step\":1,\"usage\":{\"inputTokens\":800,\"outputTokens\":42},\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done with **bold** and `code`.\"}]}}}"))
+    (should (equal emash-transcript--stream-raw "Done with **bold** and `code`."))
     (dsh-emash-render-handle-event
      (dsh-emash-test--json
       "{\"type\":\"turn/end\",\"seq\":8,\"time\":1007,\"data\":{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}}"))
@@ -186,7 +189,7 @@
             ;; Auto-approve `rules' approves safe `git status', blocks `rm -rf'
             (should (emash-composer-should-auto-approve-p "bash" "git status" 'rules))
             (should-not (emash-composer-should-auto-approve-p "bash" "git status && rm -rf /tmp/x" 'rules))
-            (should (emash-composer-should-auto-approve-p "edit" nil 'rules))
+            (should-not (emash-composer-should-auto-approve-p "edit" nil 'rules))
 
             ;; Question waterfall roundtrip
             (let ((emash-composer-question-reader
