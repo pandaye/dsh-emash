@@ -94,6 +94,7 @@ Set to nil to keep the model/server default."
 (defvar-local dsh-emash--model-selection nil
   "Current model selection hash-table (`provider', `model', `reasoningEffort').")
 
+(defvar-local dsh-emash--permission-ready nil)
 (defvar-local dsh-emash--permission-preset nil
   "Current permission preset name from `permissions' projection.")
 
@@ -452,7 +453,11 @@ Set to nil to keep the model/server default."
     ("permissions"
      (when (hash-table-p val)
        (when-let* ((cur (emash-hash-get val "currentValue")))
-         (setq dsh-emash--permission-preset cur))))
+         (setq dsh-emash--permission-preset cur)
+         (when-let* ((ready dsh-emash--permission-ready)
+                     ((equal cur "workspace-write")))
+           (setq dsh-emash--permission-ready nil)
+           (funcall ready t nil)))))
     ("plan"
      (when (hash-table-p val)
        (setq dsh-emash--plan-state
@@ -868,6 +873,165 @@ Set to nil to keep the model/server default."
           (maphash (lambda (k v) (dsh-emash-render-apply-projection k v))
                    vals))))))
 
+;;; Delegated DSH sessions
+
+(defvar-local dsh-emash--worker-ready nil)
+(defvar-local dsh-emash--worker-round nil)
+(defvar-local dsh-emash--worker-turn nil)
+(defvar-local dsh-emash--worker-answer nil)
+(defvar-local dsh-emash--worker-replies 0)
+
+(defun dsh-emash--worker-callback (job n next)
+  "Ignore stale replies and stop JOB on RPC failure."
+  (lambda (ok res)
+    (when (emash-agent-active-p job n)
+      (condition-case err
+          (if ok (funcall next res)
+            (emash-agent-update job n 'error "dsh_rpc_failed"))
+        (error (message "DSH delegation: %s" (error-message-string err))
+               (emash-agent-update job n 'error "dsh_setup_failed"))))))
+
+(defun dsh-emash--worker-model (profile cat)
+  (let ((provider (or (plist-get profile :provider)
+                      (emash-hash-get (emash-hash-get cat "default") "provider")))
+        (model (plist-get profile :model))
+        (effort (plist-get profile :effort)))
+    (unless (and (stringp provider)
+                 (cl-loop for group across (emash-hash-get cat "groups")
+                          thereis
+                          (and (equal provider (emash-hash-get group "id"))
+                               (cl-loop for m across (emash-hash-get group "models")
+                                        thereis
+                                        (and (equal model (emash-hash-get m "id"))
+                                             (seq-some
+                                              (lambda (e) (equal effort (emash-hash-get e "id")))
+                                              (emash-hash-get (emash-hash-get m "reasoning")
+                                                              "efforts")))))))
+      (error "Unknown DSH provider, model or reasoning effort"))
+    provider))
+
+(defun dsh-emash--worker-prompt (job n text)
+  (when (and (emash-agent-active-p job n) (not (equal n dsh-emash--worker-round)))
+    (unless (and (equal dsh-emash--permission-preset "workspace-write")
+                 (equal dsh-emash--session-id (emash-agent-task-session job))
+                 (not emash-transcript--busy)
+                 (zerop (emash-composer-pending-count (current-buffer))))
+      (error "DSH session busy or permission changed"))
+    (setq dsh-emash--worker-round n dsh-emash--worker-answer nil
+          dsh-emash--worker-turn nil dsh-emash--worker-replies 0)
+    (emash-agent-update job n 'progress)
+    (dsh-emash--send-prompt (current-buffer) dsh-emash--session-id nil text "queue")))
+
+(defun dsh-emash--worker-permission (job n text)
+  (let ((buf (emash-agent-task-buffer job)))
+    (dsh-emash-dsh-permission-catalog
+     (dsh-emash--worker-callback
+      job n
+      (lambda (cat)
+        (unless (seq-some (lambda (opt) (equal "workspace-write" (emash-hash-get opt "value")))
+                          (emash-hash-get cat "options"))
+          (error "DSH workspace-write unavailable"))
+        (with-current-buffer buf
+          (if (equal dsh-emash--permission-preset "workspace-write")
+              (dsh-emash--worker-prompt job n text)
+            (dsh-emash-dsh-commands-execute
+             dsh-emash--session-id "/permission workspace-write"
+             (dsh-emash--worker-callback
+              job n (lambda (_)
+                      (with-current-buffer buf
+                        (if (equal dsh-emash--permission-preset "workspace-write")
+                            (dsh-emash--worker-prompt job n text)
+                          ;; The command and projection arrive on different transports.
+                          (setq dsh-emash--permission-ready
+                                (dsh-emash--worker-callback
+                                 job n (lambda (_) (dsh-emash--worker-prompt job n text))))))))))))))))
+
+(defun dsh-emash-agent-send (job n text)
+  (let* ((profile (emash-agent-task-profile job))
+         (model (plist-get profile :model))
+         (effort (plist-get profile :effort)))
+    (dsh-emash-dsh-model-catalog
+     (dsh-emash--worker-callback
+      job n
+      (lambda (cat)
+        (let ((provider (dsh-emash--worker-model profile cat)))
+          (dsh-emash-dsh-select-model
+           (emash-agent-task-session job) provider model effort
+           (dsh-emash--worker-callback
+            job n
+            (lambda (res)
+              (let ((sel (emash-hash-get res "selected")))
+                (unless (and (equal provider (emash-hash-get sel "provider"))
+                             (equal model (emash-hash-get sel "model"))
+                             (equal effort (emash-hash-get sel "reasoningEffort")))
+                  (error "DSH selected different model settings"))
+                (with-current-buffer (emash-agent-task-buffer job)
+                  (setq dsh-emash--model-selection sel))
+                (dsh-emash--worker-permission job n text)))))))))))
+
+(defun dsh-emash-agent-start (job n text)
+  (let ((dir (emash-agent-task-cwd job)) (title (emash-agent-task-title job)))
+    (dsh-emash-dsh-ensure
+     (dsh-emash--worker-callback
+      job n
+      (lambda (_)
+        (dsh-emash-dsh-session-create
+         dir
+         (dsh-emash--worker-callback
+          job n
+          (lambda (res)
+            (let* ((sid (emash-hash-get res "sessionId"))
+                   (buf (and (stringp sid) (not (gethash sid dsh-emash--chat-buffers))
+                             (dsh-emash--prepare-chat-buffer sid dir title))))
+              (unless buf (error "Missing or duplicate DSH session"))
+              (dsh-emash--bind-session buf sid dir title)
+              (setf (emash-agent-task-session job) sid)
+              (with-current-buffer buf
+                (emash-agent-bind job)
+                (setq-local emash-auto-approve-policy nil)
+                (setq dsh-emash--worker-ready (lambda () (dsh-emash-agent-send job n text))))
+              (dsh-emash-dsh-follow-connect buf sid))))
+         dsh-emash-default-agent-preset))))))
+
+(defun dsh-emash-agent-cancel (job n)
+  (with-current-buffer (emash-agent-task-buffer job)
+    (if (not (equal dsh-emash--worker-round n))
+        (emash-agent-update job n 'cancelled)
+      (dsh-emash-dsh-session-cancel
+       dsh-emash--session-id
+       (lambda (ok _) (unless ok (emash-agent-update job n 'error "cancel_failed")))))))
+
+(defun dsh-emash--worker-event (type data)
+  "Only live events after a matching turn start may settle a round."
+  (let ((turn (emash-hash-get data "turn"))
+        (job emash-agent-current)
+        (n dsh-emash--worker-round))
+    (when (and job n (integerp turn) (= n (emash-agent-task-round job)))
+      (cond
+       ((and (equal type "turn/start") (not dsh-emash--worker-turn))
+        (setq dsh-emash--worker-turn turn))
+       ((equal turn dsh-emash--worker-turn)
+        (pcase type
+          ("assistant/message"
+           (setq dsh-emash--worker-answer
+                 (dsh-emash--extract-message-text
+                  (emash-hash-get (emash-hash-get data "message") "content") "text")))
+          ("turn/end"
+           (pcase (emash-hash-get (emash-hash-get data "reason") "kind")
+             ((or "completed" "end_turn")
+              (emash-agent-update job n 'completed (or dsh-emash--worker-answer "")))
+             ((or "cancelled" "interrupted" "aborted")
+              (emash-agent-update job n 'cancelled))
+             (_ (emash-agent-update job n 'error "dsh_turn_failed"))))))))))
+
+(emash-agent-register-backend 'dsh :access 'workspace-write
+                              :available (lambda ()
+                                           (or (not dsh-emash-server-auto-start)
+                                               (executable-find dsh-emash-executable)
+                                               (dsh-emash-dsh--managed-p)))
+                              :start #'dsh-emash-agent-start
+                              :send #'dsh-emash-agent-send :cancel #'dsh-emash-agent-cancel)
+
 ;;; Waterfall approvals & user questions
 
 (defun dsh-emash--extract-command (chat-buf request)
@@ -890,11 +1054,39 @@ Set to nil to keep the model/server default."
          (en (and (hash-table-p disp) (emash-hash-get disp "en"))))
     (or en raw "permission requested")))
 
+(defun dsh-emash--worker-resume (buf)
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (and emash-agent-current dsh-emash--worker-round
+                 (zerop dsh-emash--worker-replies)
+                 (eq (emash-agent-task-status emash-agent-current) 'waiting-user)
+                 (zerop (emash-composer-pending-count buf)))
+        (emash-agent-update emash-agent-current dsh-emash--worker-round 'progress)))))
+
+(defun dsh-emash--reply-interaction (item outcome)
+  (let ((buf (plist-get item :buffer)))
+    (when (and (buffer-live-p buf)
+               (equal dsh-emash-dsh--client-id (plist-get item :client-id))
+               (with-current-buffer buf
+                 (or (not emash-agent-current)
+                     (emash-agent-active-p emash-agent-current (plist-get item :round)))))
+      (with-current-buffer buf
+        (when emash-agent-current (cl-incf dsh-emash--worker-replies)))
+      (dsh-emash-dsh-events-result
+       (plist-get item :client-id) (plist-get item :id) outcome
+       (lambda (ok _)
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (when (and emash-agent-current
+                        (emash-agent-active-p emash-agent-current (plist-get item :round)))
+               (cl-decf dsh-emash--worker-replies)
+               (if ok (dsh-emash--worker-resume buf)
+                 (emash-agent-update emash-agent-current (plist-get item :round)
+                                     'error "interaction_failed"))))))))))
+
 (defun dsh-emash--prompt-approval-item (item)
   "Interactively resolve queued dsh approval ITEM."
-  (let* ((cid (plist-get item :client-id))
-         (eid (plist-get item :id))
-         (chat-buf (plist-get item :buffer))
+  (let* ((chat-buf (plist-get item :buffer))
          (title (plist-get item :title))
          (req (plist-get item :request))
          (cmd (dsh-emash--extract-command chat-buf req))
@@ -910,13 +1102,11 @@ Set to nil to keep the model/server default."
                                     prompt (mapcar #'car choices))
                          (completing-read prompt (mapcar #'car choices) nil t)))
                (decision (or (cdr (assoc picked choices)) "rejected")))
-          (dsh-emash-dsh-events-result
-           cid eid (emash-ht "kind" "result" "value" decision) nil))
+          (dsh-emash--reply-interaction item (emash-ht "kind" "result" "value" decision)))
       (quit
-       (dsh-emash-dsh-events-result
-        cid eid (emash-ht "kind" "result" "value" "rejected") nil)))))
+       (dsh-emash--reply-interaction item (emash-ht "kind" "result" "value" "rejected"))))))
 
-(defun dsh-emash--read-single-question (q idx total)
+(defun dsh-emash--read-single-question (q idx total &optional origin)
   "Prompt user for one dsh AskUserQuestionItem Q (IDX of TOTAL)."
   (let* ((qid (emash-hash-get q "id"))
          (qtext (or (emash-hash-get q "question") "Question"))
@@ -929,7 +1119,7 @@ Set to nil to keep the model/server default."
           (push lbl labels))))
     (setq labels (nreverse labels))
     (let* ((prefix (if (> total 1) (format "Question %d/%d: " idx total) ""))
-           (prompt (format "%s%s%s: " prefix qtext
+           (prompt (format "%s%s%s%s: " (or origin "") prefix qtext
                            (if multi " (comma-separated, empty to skip)"
                              " (empty to skip)"))))
       (cond
@@ -969,9 +1159,7 @@ Set to nil to keep the model/server default."
 
 (defun dsh-emash--prompt-question-item (item)
   "Interactively resolve queued dsh question waterfall ITEM."
-  (let* ((cid (plist-get item :client-id))
-         (eid (plist-get item :id))
-         (req (plist-get item :request))
+  (let* ((req (plist-get item :request))
          (questions (emash-hash-get req "questions"))
          (qlist (if (sequencep questions) (append questions nil) nil))
          (total (length qlist)))
@@ -980,26 +1168,32 @@ Set to nil to keep the model/server default."
               (idx 0))
           (dolist (q qlist)
             (setq idx (1+ idx))
-            (push (dsh-emash--read-single-question q idx total) answers))
-          (dsh-emash-dsh-events-result
-           cid eid
-           (emash-ht "kind" "result"
-                     "value" (emash-ht "answers" (vconcat (nreverse answers))))
-           nil))
+            (push (dsh-emash--read-single-question
+                   q idx total (when (plist-get item :round)
+                                 (concat (plist-get item :title) " · "))) answers))
+          (dsh-emash--reply-interaction
+           item (emash-ht "kind" "result" "value" (emash-ht "answers" (vconcat (nreverse answers))))))
       (quit
-       (dsh-emash-dsh-events-result
-        cid eid
-        (emash-ht "kind" "rejected"
+       (dsh-emash--reply-interaction
+        item (emash-ht "kind" "rejected"
                   "error" (emash-ht "name" "cancelled"
-                                    "message" "User abandoned the questions"))
-        nil)))))
+                                    "message" "User abandoned the questions")))))))
 
 (defun dsh-emash-input-handle-waterfall (event-name event-id agent-id request)
   "Handle dsh `$events' waterfall EVENT-NAME via shared composer queue."
   (let* ((chat-buf (and agent-id (gethash agent-id dsh-emash--chat-buffers)))
-         (cid dsh-emash-dsh--client-id))
+         (cid dsh-emash-dsh--client-id)
+         (job (and (buffer-live-p chat-buf) (buffer-local-value 'emash-agent-current chat-buf)))
+         (round (and job (emash-agent-task-round job)))
+         (origin (if job (format "%s #%d · %s · %s · " (emash-agent-task-name job) round
+                                 (emash-agent-task-cwd job) (emash-agent-task-title job)) "")))
     (cond
+     ((and job (not (emash-agent-active-p job round)))
+      (dsh-emash-dsh-events-result
+       cid event-id (emash-ht "kind" "rejected" "error"
+                              (emash-ht "name" "cancelled" "message" "Session closed")) nil))
      ((equal event-name "approval/request")
+      (when job (emash-agent-update job round 'permission))
       (let* ((tool-name (or (emash-hash-get request "toolName") "tool"))
              (cmd (dsh-emash--extract-command chat-buf request))
              (reason (dsh-emash--localized-reason request))
@@ -1007,16 +1201,16 @@ Set to nil to keep the model/server default."
              (policy (if (buffer-live-p chat-buf)
                          (buffer-local-value 'emash-auto-approve-policy chat-buf)
                        emash-auto-approve-policy)))
-        (if (and policy (emash-composer-should-auto-approve-p tool-name cmd policy))
+        (if (and (not job) policy (emash-composer-should-auto-approve-p tool-name cmd policy))
             (dsh-emash-dsh-events-result
              cid event-id (emash-ht "kind" "result" "value" "allowed-once") nil)
           (emash-composer-enqueue-or-prompt
-           (list :id event-id
+           (list :id event-id :round round
                  :tag 'dsh
                  :kind 'approval
                  :client-id cid
                  :buffer chat-buf
-                 :title title
+                 :title (concat origin title)
                  :request request
                  :prompt-fn #'dsh-emash--prompt-approval-item
                  :cancel-fn (lambda (it)
@@ -1036,13 +1230,14 @@ Set to nil to keep the model/server default."
                          t)))))
            (functionp emash-composer-permission-reader)))))
      ((equal event-name "user-questions/request")
+      (when job (emash-agent-update job round 'input-needed))
       (emash-composer-enqueue-or-prompt
-       (list :id event-id
+       (list :id event-id :round round
              :tag 'dsh
              :kind 'question
              :client-id cid
              :buffer chat-buf
-             :title "AskUserQuestion"
+             :title (concat origin "AskUserQuestion")
              :request request
              :prompt-fn #'dsh-emash--prompt-question-item
              :cancel-fn (lambda (it)
@@ -1120,9 +1315,20 @@ Set to nil to keep the model/server default."
       (lambda (sid) (gethash sid dsh-emash--chat-buffers)))
 (setq dsh-emash-dsh-host-needed-fn #'dsh-emash--host-needed-p)
 (setq dsh-emash-dsh-interaction-handler #'dsh-emash-input-handle-waterfall)
-(setq dsh-emash-dsh-interaction-cancel-fn #'emash-composer-cancel-by-id)
+(setq dsh-emash-dsh-follow-lost-fn #'emash-agent-close)
+(setq dsh-emash-dsh-interaction-cancel-fn
+      (lambda (eid)
+        (emash-composer-cancel-by-id eid 'dsh dsh-emash-dsh--client-id)
+        (maphash (lambda (_ buf)
+                   (when (buffer-live-p buf) (dsh-emash--worker-resume buf)))
+                 dsh-emash--chat-buffers)))
 (setq dsh-emash-dsh-generation-retired-fn
-      (lambda () (emash-composer-drop-by-tag 'dsh)))
+      (lambda ()
+        (emash-composer-drop-by-tag 'dsh)
+        (maphash (lambda (_ buf)
+                   (when (buffer-live-p buf)
+                     (with-current-buffer buf (emash-agent-close))))
+                 dsh-emash--chat-buffers)))
 
 (setq dsh-emash-dsh-commands-changed-fn
       (lambda ()
@@ -1152,6 +1358,10 @@ Set to nil to keep the model/server default."
                 (setq dsh-emash--session-questions
                       (emash-hash-get vals "userQuestions")))
               (dsh-emash-render-apply-snapshot snapshot load-all)
+              (when-let* ((ready dsh-emash--worker-ready))
+                (setq dsh-emash--worker-ready nil)
+                (when (emash-agent-active-p emash-agent-current 1)
+                  (funcall ready)))
               (when initial
                 (goto-char (point-max))))))))
 
@@ -1159,6 +1369,11 @@ Set to nil to keep the model/server default."
       (lambda (buf event)
         (when (buffer-live-p buf)
           (with-current-buffer buf
+            (let ((seq (emash-hash-get event "seq")))
+              (when (and emash-agent-current (integerp seq)
+                         (> seq dsh-emash--anchor-seq))
+                (dsh-emash--worker-event (emash-hash-get event "type")
+                                         (emash-hash-get event "data"))))
             (dsh-emash-render-handle-event event)))))
 
 (setq dsh-emash-dsh-follow-stream-fn
@@ -1189,6 +1404,7 @@ Set to nil to keep the model/server default."
   "Clear transcript and reload it from dsh `session/follow'.
 With prefix argument LOAD-ALL (`C-u C-c C-r'), request fuller history."
   (interactive "P")
+  (when emash-agent-current (user-error "This session is managed by Emash delegation"))
   (unless dsh-emash--session-id
     (user-error "No active dsh session in this buffer"))
   (let ((buf (current-buffer))
@@ -1204,7 +1420,8 @@ With prefix argument LOAD-ALL (`C-u C-c C-r'), request fuller history."
 
 (defun dsh-emash--send-prompt (buf sid raw text mode)
   "Submit TEXT (from RAW) to dsh SID in BUF with MODE (`queue' or `steer')."
-  (let ((req-id (dsh-emash-dsh--next-id "msg")))
+  (let ((req-id (dsh-emash-dsh--next-id "msg"))
+        (round (buffer-local-value 'dsh-emash--worker-round buf)))
     (with-current-buffer buf
       (push req-id dsh-emash--pending-user-ids)
       (setq emash-transcript--busy t
@@ -1220,14 +1437,18 @@ With prefix argument LOAD-ALL (`C-u C-c C-r'), request fuller history."
          (with-current-buffer buf
            (setq dsh-emash--pending-user-ids
                  (delete req-id dsh-emash--pending-user-ids))
-           (emash-transcript-error (dsh-emash-dsh-error-message res))
-           (when (string-empty-p (string-trim (emash-composer-text)))
-             (emash-composer-replace raw))))))))
+           (when (or (not round) (emash-agent-active-p emash-agent-current round))
+             (emash-transcript-error (dsh-emash-dsh-error-message res)))
+           (if round
+               (emash-agent-update emash-agent-current round 'error "prompt_failed")
+             (when (string-empty-p (string-trim (emash-composer-text)))
+               (emash-composer-replace raw)))))))))
 
 (defun dsh-emash-send-or-cancel (&optional steer)
   "Submit input, queue/steer if busy, or cancel if busy with empty input.
 With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
   (interactive "P")
+  (when emash-agent-current (user-error "This session is managed by Emash delegation"))
   (unless dsh-emash--session-id
     (user-error "No active dsh session in this buffer"))
   (let* ((raw (emash-composer-text))
@@ -1278,6 +1499,7 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
 (defun dsh-emash-select-model ()
   "Switch active model (and optional effort) via `session/modelCatalog'."
   (interactive)
+  (when emash-agent-current (user-error "This session is managed by Emash delegation"))
   (unless dsh-emash--session-id
     (user-error "No active dsh session in this buffer"))
   (let ((buf (current-buffer))
@@ -1352,6 +1574,7 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
 (defun dsh-emash-select-effort ()
   "Switch reasoning effort for the current session's active model."
   (interactive)
+  (when emash-agent-current (user-error "This session is managed by Emash delegation"))
   (unless dsh-emash--session-id
     (user-error "No active dsh session in this buffer"))
   (let ((buf (current-buffer))
@@ -1410,6 +1633,7 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
 (defun dsh-emash-select-mode ()
   "Switch the dsh permission preset via `permissionPresets/catalog'."
   (interactive)
+  (when emash-agent-current (user-error "This session is managed by Emash delegation"))
   (unless dsh-emash--session-id
     (user-error "No active dsh session in this buffer"))
   (let ((sid dsh-emash--session-id)
@@ -1675,6 +1899,7 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
   (interactive)
   (maphash (lambda (_sid buf)
              (when (buffer-live-p buf)
+               (with-current-buffer buf (when emash-agent-current (emash-agent-close)))
                (dsh-emash-dsh-follow-disconnect buf)))
            dsh-emash--chat-buffers)
   (dsh-emash-dsh-host-disconnect)
@@ -1693,7 +1918,7 @@ With prefix argument STEER (`C-u C-c C-c') while busy, steers the running turn."
                                        (user-error "Cannot locate dsh-emash source")))))
     (dolist (f '("dsh-emash-dsh.el" "dsh-emash.el"))
       (load (expand-file-name f dir) nil t))
-    (when (and (derived-mode-p 'dsh-emash-mode) dsh-emash--session-id)
+    (when (and (derived-mode-p 'dsh-emash-mode) dsh-emash--session-id (not emash-agent-current))
       (dsh-emash-reload-session))
     (message "Reloaded dsh-emash from %s" dir)))
 

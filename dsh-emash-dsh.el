@@ -905,6 +905,8 @@ HANDLER receives (KIND PAYLOAD-OR-ERROR): `item', `error', or `end'."
 (defun dsh-emash-dsh--host-on-close (proc)
   "Handle host WebSocket PROC closure and schedule reconnect if needed."
   (when (eq proc dsh-emash-dsh--host-process)
+    (when (and dsh-emash-dsh--client-id dsh-emash-dsh-generation-retired-fn)
+      (funcall dsh-emash-dsh-generation-retired-fn))
     (setq dsh-emash-dsh--host-process nil
           dsh-emash-dsh--host-ready nil
           dsh-emash-dsh--client-id nil)
@@ -974,6 +976,8 @@ HANDLER receives (KIND PAYLOAD-OR-ERROR): `item', `error', or `end'."
         (when (buffer-live-p (process-buffer proc))
           (kill-buffer (process-buffer proc)))))))
 
+(defvar dsh-emash-dsh-follow-lost-fn nil)
+
 (defun dsh-emash-dsh-follow-connect (chat-buf session-id &optional load-all)
   "Connect CHAT-BUF to `session/follow' for SESSION-ID.
 When LOAD-ALL is non-nil, requests a larger history window."
@@ -1022,7 +1026,8 @@ When LOAD-ALL is non-nil, requests a larger history window."
                                          chat-buf (dsh-emash-dsh--hash-get val "frame"))))))
                           ('error
                            (message "dsh follow error: %s"
-                                    (dsh-emash-dsh-error-message val)))
+                                    (dsh-emash-dsh-error-message val))
+                           (when (process-live-p p) (delete-process p)))
                           ('end
                            (when (process-live-p p) (delete-process p))))))))
                  (lambda (p)
@@ -1032,6 +1037,8 @@ When LOAD-ALL is non-nil, requests a larger history window."
                      (with-current-buffer chat-buf
                        (when (eq p (bound-and-true-p dsh-emash--follow-process))
                          (setq-local dsh-emash--follow-process nil)
+                         (when dsh-emash-dsh-follow-lost-fn
+                           (funcall dsh-emash-dsh-follow-lost-fn))
                          (unless (timerp (bound-and-true-p
                                           dsh-emash--follow-reconnect-timer))
                            (setq-local dsh-emash--follow-reconnect-timer
