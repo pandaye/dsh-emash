@@ -485,5 +485,26 @@ reply or the next block starts, so assertions about body text unfold first."
         (funcall (pop callbacks) t nil)
         (should (eq 'running (emash-agent-task-status job)))))))
 
+(ert-deftest dsh-emash-agent-default-effort ()
+  "A model with no reasoning options must receive no effort override."
+  (with-temp-buffer
+    (let* ((profile '(:provider "p" :model "m" :effort "default"))
+           (job (make-emash-agent-task :round 1 :status 'starting :profile profile
+                                       :buffer (current-buffer)))
+           (cat (dsh-emash-test--json
+                 "{\"groups\":[{\"id\":\"p\",\"models\":[{\"id\":\"m\"}]}]}"))
+           sent)
+      (should-error (dsh-emash--worker-model (plist-put (copy-sequence profile) :effort "high") cat))
+      (cl-letf (((symbol-function 'dsh-emash-dsh-model-catalog)
+                 (lambda (cb) (funcall cb t cat)))
+                ((symbol-function 'dsh-emash-dsh-select-model)
+                 (lambda (_ p m effort cb)
+                   (should-not effort)
+                   (funcall cb t (emash-ht "selected" (emash-ht "provider" p "model" m)))))
+                ((symbol-function 'dsh-emash--worker-permission)
+                 (lambda (_ _n text) (setq sent text))))
+        (dsh-emash-agent-send job 1 "hello")
+        (should (equal sent "hello"))))))
+
 (provide 'dsh-emash-test)
 ;;; dsh-emash-test.el ends here

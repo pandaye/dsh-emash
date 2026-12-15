@@ -903,10 +903,11 @@ Set to nil to keep the model/server default."
                                (cl-loop for m across (emash-hash-get group "models")
                                         thereis
                                         (and (equal model (emash-hash-get m "id"))
-                                             (seq-some
-                                              (lambda (e) (equal effort (emash-hash-get e "id")))
-                                              (emash-hash-get (emash-hash-get m "reasoning")
-                                                              "efforts")))))))
+                                             (or (equal effort "default")
+                                                 (seq-some
+                                                  (lambda (e) (equal effort (emash-hash-get e "id")))
+                                                  (emash-hash-get (emash-hash-get m "reasoning")
+                                                                  "efforts"))))))))
       (error "Unknown DSH provider, model or reasoning effort"))
     provider))
 
@@ -949,7 +950,8 @@ Set to nil to keep the model/server default."
 (defun dsh-emash-agent-send (job n text)
   (let* ((profile (emash-agent-task-profile job))
          (model (plist-get profile :model))
-         (effort (plist-get profile :effort)))
+         (requested (plist-get profile :effort))
+         (effort (unless (equal requested "default") requested)))
     (dsh-emash-dsh-model-catalog
      (dsh-emash--worker-callback
       job n
@@ -963,7 +965,7 @@ Set to nil to keep the model/server default."
               (let ((sel (emash-hash-get res "selected")))
                 (unless (and (equal provider (emash-hash-get sel "provider"))
                              (equal model (emash-hash-get sel "model"))
-                             (equal effort (emash-hash-get sel "reasoningEffort")))
+                             (or (null effort) (equal effort (emash-hash-get sel "reasoningEffort"))))
                   (error "DSH selected different model settings"))
                 (with-current-buffer (emash-agent-task-buffer job)
                   (setq dsh-emash--model-selection sel))
